@@ -30299,6 +30299,157 @@ describe("turn steering (_session/steering)", () => {
     },
   );
 
+  describe("the outcome of a steer in an autonomous cycle", () => {
+    const boom = "API Error: 500 boom";
+    const failedResult = { is_error: true, stop_reason: null, result: boom };
+    const resultOnly = { result: "cached answer", usage: { input_tokens: 0, output_tokens: 0 } };
+
+    /** Runs a steer in an autonomous cycle that already sent text, with a prompt
+     *  waiting behind it. `answer` gives the frames between the steer's echo and
+     *  its result, and what its result overrides. */
+    async function runSteer(options: {
+      steer?: string;
+      capabilities?: string[];
+      answer?: any[];
+      result: Record<string, unknown>;
+      promptResult?: Record<string, unknown>;
+    }) {
+      const updates: any[] = [];
+      const agent = new ClaudeAcpAgent(
+        { sessionUpdate: async (n: any) => void updates.push(n.update) } as unknown as AcpClient,
+        { log: () => {}, error: () => {} },
+      );
+      if (options.capabilities) {
+        await initializeClient(agent, {
+          _meta: { jetbrains: { air: { version: 1, capabilities: options.capabilities } } },
+        });
+      }
+      const cycleStarted = Promise.withResolvers<void>();
+      const answerTo = (message: any, overrides: Record<string, unknown> = {}) => ({
+        ...createResultMessage(),
+        origin: { kind: "human" },
+        user_message_uuid: message.uuid,
+        user_message_uuids: [message.uuid],
+        ...overrides,
+      });
+      injectGeneratorSession(agent, (input) => {
+        async function* messageGenerator() {
+          const iter = input[Symbol.asyncIterator]();
+          const initial = await iter.next();
+          yield userEcho(initial.value);
+          yield {
+            type: "active_goal",
+            value: { condition: "Original", iterations: 2, set_at: 1, tokens_at_start: 0 },
+            uuid: randomUUID(),
+            session_id: "test-session",
+          };
+          yield answerTo(initial.value);
+          yield idleMessage();
+
+          yield { type: "system", subtype: "session_state_changed", state: "running" };
+          yield createAssistantText("cycle");
+          cycleStarted.resolve();
+          const steered = await iter.next();
+          const queued = await iter.next();
+          yield { ...createResultMessage(), origin: { kind: "task-notification" } };
+          yield userEcho(steered.value);
+          yield* options.answer ?? [];
+          yield answerTo(steered.value, options.result);
+          yield userEcho(queued.value);
+          yield answerTo(queued.value, options.promptResult);
+          yield idleMessage();
+        }
+        return messageGenerator();
+      });
+
+      const send = (text: string) => ({
+        sessionId: "test-session",
+        prompt: [{ type: "text" as const, text }],
+      });
+      await agent.prompt(send("/goal Original"));
+      await cycleStarted.promise;
+      await waitFor(() => updates.some((update) => update.content?.text === "cycle"));
+      await expect(agent.steer(send(options.steer ?? "steer"))).resolves.toEqual({
+        outcome: "injected",
+      });
+      const [prompt] = await Promise.allSettled([agent.prompt(send("queued"))]);
+      await agent.sessions["test-session"]?.consumer;
+
+      const air = updates.map((update) => update._meta?.jetbrains?.air).filter(Boolean);
+      return {
+        prompt,
+        texts: updates
+          .filter((update) => update.sessionUpdate === "agent_message_chunk")
+          .map((update) => update.content.text),
+        failures: air.map((meta) => meta.sessionFailure).filter(Boolean),
+        goals: air.map((meta) => meta.goal).filter((goal) => goal !== undefined),
+      };
+    }
+
+    const apiError = { ...createAssistantText(boom), error: "server_error" };
+    const refusal = createAssistantText("");
+    Object.assign(refusal.message, {
+      content: [],
+      stop_reason: "refusal",
+      stop_details: { type: "refusal", explanation: "refused" },
+    });
+
+    it.each<[string, Omit<Parameters<typeof runSteer>[0], "capabilities">, string[]]>([
+      ["an error that only its result has", { result: failedResult }, [boom]],
+      [
+        "an error after a part of its answer",
+        {
+          answer: [createAssistantText("part")],
+          result: failedResult,
+        },
+        ["part", boom],
+      ],
+      ["an API error, once", { answer: [apiError], result: failedResult }, [boom]],
+      ["an answer that only its result has", { result: resultOnly }, ["cached answer"]],
+      ["a refusal", { answer: [refusal], result: { stop_reason: "refusal" } }, ["refused"]],
+      [
+        "nothing for an aborted answer",
+        {
+          result: { ...failedResult, terminal_reason: "aborted_streaming" },
+        },
+        [],
+      ],
+    ])("shows %s", async (_name, options, expected) => {
+      const { texts, prompt } = await runSteer({ ...options, promptResult: resultOnly });
+
+      // The prompt's own result-only answer still comes after it.
+      expect(texts).toEqual(["cycle", ...expected, "cached answer"]);
+      expect(prompt).toMatchObject({ status: "fulfilled", value: { stopReason: "end_turn" } });
+    });
+
+    it("reports a failed steer to AIR as a session failure", async () => {
+      const { texts, failures, prompt } = await runSteer({
+        capabilities: ["sessionFailure"],
+        answer: [apiError],
+        result: failedResult,
+      });
+
+      expect(failures[0]).toMatchObject({ severity: "error", title: boom });
+      expect(texts).toEqual(["cycle"]);
+      expect(prompt).toMatchObject({ status: "fulfilled", value: { stopReason: "end_turn" } });
+    });
+
+    it.each([
+      ["rolls back the goal of a steer that failed", failedResult, {}, "Original"],
+      ["keeps the goal of a steer when a later prompt fails", {}, failedResult, "Replacement"],
+    ])("%s", async (_name, result, promptResult, objective) => {
+      const { goals } = await runSteer({
+        capabilities: [],
+        steer: "/goal Replacement",
+        result,
+        promptResult,
+      });
+
+      expect(goals).toContainEqual(expect.objectContaining({ objective: "Replacement" }));
+      expect(goals.at(-1)).toMatchObject({ objective });
+    });
+  });
+
   it("records a pending autonomous-cycle steer as cancelled on session/cancel", async () => {
     const agent = createMockAgent();
     const autonomousStarted = Promise.withResolvers<void>();
