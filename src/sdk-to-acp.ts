@@ -440,7 +440,13 @@ export function toAcpNotifications(
                   ) {
                     return;
                   }
-                  await client.sessionUpdate({ sessionId, update });
+                  // Not awaited: a client that stopped reading must not hold the
+                  // hook (see `createPostToolUseHook`).
+                  client
+                    .sessionUpdate({ sessionId, update })
+                    .catch((error) =>
+                      logger.error(`Session ${sessionId}: failed to send a tool update:`, error),
+                    );
                 },
                 onRelease: () => options?.toolCallFields?.finishHook(hookToolCallId),
               },
